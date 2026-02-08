@@ -1,0 +1,1164 @@
+#-------------------------------------------------------------------------------------------------------------
+#Pi Pico 3 BMS Interface Implementation
+#Engineer Joel E Martin, WSU, Engineering Department
+#February 2026
+#open source GNU copyright 2026
+#joel.e.martin4.civ@us.navy.mil, joel.e.martin@wsu.edu
+#-------------------------------------------------------------------------------------------------------------
+# get libraries
+#-------------------------------------------------------------------------------------------------------------
+from machine import UART, Pin                       # Import UART and Pin classes from machine module
+import time                                         # Import time module for delays
+import struct                                       # Import struct for potential binary data packing
+#-------------------------------------------------------------------------------------------------------------
+# Initialize UART 0 and 1
+#-------------------------------------------------------------------------------------------------------------
+uart0 = UART(0, baudrate=9600, tx=Pin(0), rx=Pin(1), timeout=200) # 9600 baud, TX=GPIO0, RX=GPIO1, 200ms timeout
+uart1 = UART(1, baudrate=9600, tx=Pin(8), rx=Pin(9), timeout=200) # 9600 baud, TX=GPIO8, RX=GPIO9, 200ms timeout
+#-------------------------------------------------------------------------------------------------------------
+def modbus_crc(data):                               # Calculate Modbus CRC-16 checksum
+    crc = 0xFFFF                                    # Initialize CRC to 0xFFFF
+    for byte in data:                               # Loop through each byte in data
+        crc ^= byte                                 # XOR byte into least significant byte of CRC
+        for _ in range(8):                          # Process each bit (8 bits per byte)
+            if crc & 0x0001:                        # Check if LSB is 1
+                crc >>= 1                           # Shift right by 1 bit
+                crc ^= 0xA001                       # XOR with polynomial 0xA001
+            else:                                   # If LSB is 0
+                crc >>= 1                           # Just shift right by 1 bit
+    return crc.to_bytes(2, 'little')                # Convert CRC to 2 bytes, little-endian (low byte first)
+#-------------------------------------------------------------------------------------------------------------
+def send_read(uart=0, slave=0xD2, func=0x03, start_addr=0x000C, count=1): # Send Modbus read request to BMS
+    frame = bytearray([                             # Create byte array for Modbus frame
+        slave,                                      # Slave address (0xD2 for Daly BMS)
+        func,                                       # Function code (0x03 = read holding registers)
+        (start_addr >> 8) & 0xFF, start_addr & 0xFF,# Start address high byte, low byte
+        (count >> 8) & 0xFF, count & 0xFF])         # Register count high byte, low byte
+    frame += modbus_crc(frame)                      # Append CRC checksum to frame
+    if uart == 0:                                   # Check which port to use
+        uart0.write(frame)                          # Send frame over UART0
+    else:                                           # Otherwise use UART1
+        uart1.write(frame)                          # Send frame over UART1
+    time.sleep_ms(100)                              # Wait 100ms for BMS to process
+#-------------------------------------------------------------------------------------------------------------
+def read_response(uart=0):                          # Read and validate Modbus response from BMS
+    uart_port = uart0 if uart == 0 else uart1      # Select UART port based on parameter
+    if uart_port.any():                             # Check if any data available in UART buffer
+        resp = uart_port.read()                     # Read all available bytes from UART
+        if len(resp) >= 5 and resp[0] == 0xD2 and resp[1] == 0x03: # Validate minimum length, slave addr, function code
+            byte_count = resp[2]                    # Extract data byte count from response
+            if len(resp) >= 3 + byte_count + 2:     # Verify complete response (header + data + CRC)
+                data = resp[3:3+byte_count]         # Extract data bytes (skip header, exclude CRC)
+                crc_received = resp[-2:]            # Extract last 2 bytes (CRC)
+                crc_calc = modbus_crc(resp[:-2])    # Calculate CRC on all bytes except CRC itself
+                if crc_received == crc_calc:        # Verify CRC matches
+                    return data                     # Return valid data
+    return None                                     # Return None if no valid response
+#-------------------------------------------------------------------------------------------------------------
+def bytes_to_uint16(data):                          # Convert 2 bytes to unsigned 16-bit integer (big-endian)
+    if len(data) >= 2:                              # Ensure at least 2 bytes available
+        return (data[0] << 8) | data[1]             # Combine high byte and low byte (big-endian)
+    return None                                     # Return None if insufficient data
+#-------------------------------------------------------------------------------------------------------------
+# CELL VOLTAGE FUNCTIONS
+#---------------------------------Read individual cell voltages (0x00-0x1F)-----------------------------------
+def read_cell_voltages(uart=0, num_cells=8):        # Read multiple cell voltages starting at 0x00
+    send_read(uart=uart, start_addr=0x00, count=num_cells) # Request num_cells registers from address 0x00
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        voltages = []                               # Initialize empty voltage list
+        for i in range(0, len(data), 2):            # Loop through data in 2-byte chunks
+            raw = bytes_to_uint16(data[i:i+2])      # Convert 2 bytes to uint16
+            if raw is not None:                     # If conversion successful
+                voltages.append(raw * 0.001)        # Convert mV to V (multiply by 0.001), add to list
+        return (data.hex(), voltages)               # Return hex string and voltage list
+    return (None, None)                             # Return None if no valid data
+#---------------------Read single cell voltage (cell_num: 0-15)--------------------------
+def read_single_cell_voltage(uart=0, cell_num=0):   # Read voltage of a single cell
+    addr = 0x00 + cell_num                          # Calculate register address (0x00 + cell number)
+    send_read(uart=uart, start_addr=addr, count=1)  # Request 1 register from calculated address
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V if valid
+        return (data.hex(), voltage)                # Return hex string and voltage
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------------------------------------------------------------------------------
+# TEMPERATURE FUNCTIONS 
+#-------------------------------------Read battery temperatures (0x20-0x27)-----------------------------------
+def read_temperatures(uart=0, num_sensors=8):       # Read multiple temperature sensors starting at 0x20
+    send_read(uart=uart, start_addr=0x20, count=num_sensors) # Request num_sensors registers from address 0x20
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        temps = []                                  # Initialize empty temperature list
+        for i in range(0, len(data), 2):            # Loop through data in 2-byte chunks
+            raw = bytes_to_uint16(data[i:i+2])      # Convert 2 bytes to uint16
+            if raw is not None:                     # If conversion successful
+                temps.append(raw - 40)              # Subtract 40°C offset, add to list
+        return (data.hex(), temps)                  # Return hex string and temperature list
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------------------------------------------------------------------------------
+# VOLTAGE AND CURRENT FUNCTIONS
+#--------------------------------------Read total battery voltage (0x28)--------------------------------------
+def read_total_voltage(uart=0):                     # Read total battery pack voltage
+    send_read(uart=uart, start_addr=0x28, count=1)  # Request 1 register from address 0x28
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.1 if raw is not None else None # Convert to volts (0.1V resolution)
+        return (data.hex(), voltage)                # Return hex string and voltage
+    return (None, None)                             # Return None if no valid data
+#---------------------------------------------Read current (0x29)---------------------------------------------
+def read_current(uart=0):                           # Read battery current (charge/discharge)
+    send_read(uart=uart, start_addr=0x29, count=1)  # Request 1 register from address 0x29
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        current = (raw - 30000) * 0.1 if raw is not None else None # Subtract 30000 offset, multiply by 0.1 for amps
+        return (data.hex(), current)                # Return hex string and current
+    return (None, None)                             # Return None if no valid data
+#----------------------------------------Read State of Charge (0x2A)-----------------------------------------
+def read_soc(uart=0):                               # Read State of Charge percentage
+    send_read(uart=uart, start_addr=0x2A, count=1)  # Request 1 register from address 0x2A
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        soc = raw * 0.1 if raw is not None else None # Convert to percentage (0.001 * 1000 / 10 = 0.1)
+        return (data.hex(), soc)                    # Return hex string and SOC percentage
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------------------------------------------------------------------------------
+# MIN/MAX FUNCTIONS
+#-------------------------------------Read maximum cell voltage (0x2B)----------------------------------------
+def read_max_cell_voltage(uart=0):                  # Read highest cell voltage in pack
+    send_read(uart=uart, start_addr=0x2B, count=1)  # Request 1 register from address 0x2B
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------Read minimum cell voltage (0x2C)----------------------------------------
+def read_min_cell_voltage(uart=0):                  # Read lowest cell voltage in pack
+    send_read(uart=uart, start_addr=0x2C, count=1)  # Request 1 register from address 0x2C
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage
+    return (None, None)                             # Return None if no valid data
+#----------------------------------Read maximum cell temperature (0x2D)---------------------------------------
+def read_max_cell_temp(uart=0):                     # Read highest cell temperature in pack
+    send_read(uart=uart, start_addr=0x2D, count=1)  # Request 1 register from address 0x2D
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature
+    return (None, None)                             # Return None if no valid data
+#---------------------------------Read minimum cell temperature (0x2E)----------------------------------------
+def read_min_cell_temp(uart=0):                     # Read lowest cell temperature in pack
+    send_read(uart=uart, start_addr=0x2E, count=1)  # Request 1 register from address 0x2E
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------------------------------------------------------------------------------
+# STATUS FUNCTIONS
+#-----------------------------------Read charge/discharge status (0x2F)---------------------------------------
+def read_charge_discharge_status(uart=0):           # Read current charge/discharge state
+    send_read(uart=uart, start_addr=0x2F, count=1)  # Request 1 register from address 0x2F
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        status_map = {0: "Stationary", 1: "Charging", 2: "Discharging"} # Define status lookup table
+        status = status_map.get(raw, f"Unknown ({raw})") if raw is not None else None # Map value to string
+        return (data.hex(), status)                 # Return hex string and status, 0=stationary, 1=charging, 2=discharging
+    return (None, None)                             # Return None if no valid data
+#----------------------------------Read battery remaining capacity (0x30)-------------------------------------
+def read_remaining_capacity(uart=0):                # Read battery remaining capacity
+    send_read(uart=uart, start_addr=0x30, count=1)  # Request 1 register from address 0x30
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        capacity = raw * 0.1 if raw is not None else None # Convert to Ah (0.1Ah resolution)
+        return (data.hex(), capacity)               # Return hex string and capacity
+    return (None, None)                             # Return None if no valid data
+#--------------------------------------------Read battery quantity (0x31)-------------------------------------
+def read_battery_quantity(uart=0):                  # Read number of battery cells/modules
+    send_read(uart=uart, start_addr=0x31, count=1)  # Request 1 register from address 0x31
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        return (data.hex(), raw)                    # Return hex string and quantity
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------Read number of temperature sensors (0x32)-------------------------------
+def read_num_temp_sensors(uart=0):                  # Read number of temperature sensors
+    send_read(uart=uart, start_addr=0x32, count=1)  # Request 1 register from address 0x32
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        return (data.hex(), raw)                    # Return hex string and sensor count
+    return (None, None)                             # Return None if no valid data
+#-----------------------------------------Read battery cycle times (0x33)-------------------------------------
+def read_cycle_times(uart=0):                       # Read battery charge/discharge cycle count
+    send_read(uart=uart, start_addr=0x33, count=1)  # Request 1 register from address 0x33
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        return (data.hex(), raw)                    # Return hex string and cycle count
+    return (None, None)                             # Return None if no valid data
+#--------------------------------------Read equilibrium/balance state (0x34)----------------------------------
+def read_balance_state(uart=0):                     # Read cell balancing active status
+    send_read(uart=uart, start_addr=0x34, count=1)  # Request 1 register from address 0x34
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        state = "On" if raw == 1 else "Off" if raw == 0 else f"Unknown ({raw})" # Convert to on/off string
+        return (data.hex(), state)                  # Return hex string and state
+    return (None, None)                             # Return None if no valid data
+#------------------------------------------Read charge MOS status (0x35)--------------------------------------
+def read_charge_mos_status(uart=0):                 # Read charge MOSFET switch status
+    send_read(uart=uart, start_addr=0x35, count=1)  # Request 1 register from address 0x35
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        status = "On" if raw == 1 else "Off" if raw == 0 else f"Unknown ({raw})" # Convert to on/off string
+        return (data.hex(), status)                 # Return hex string and status
+    return (None, None)                             # Return None if no valid data
+#---------------------------------------Read discharge MOS status (0x36)--------------------------------------
+def read_discharge_mos_status(uart=0):              # Read discharge MOSFET switch status
+    send_read(uart=uart, start_addr=0x36, count=1)  # Request 1 register from address 0x36
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        status = "On" if raw == 1 else "Off" if raw == 0 else f"Unknown ({raw})" # Convert to on/off string
+        return (data.hex(), status)                 # Return hex string and status
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------------------------------------------------------------------------------
+# ADDITIONAL METRICS
+#--------------------------------------Read average cell voltage (0x37)---------------------------------------
+def read_average_voltage(uart=0):                   # Read average cell voltage across pack
+    send_read(uart=uart, start_addr=0x37, count=1)  # Request 1 register from address 0x37
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage
+    return (None, None)                             # Return None if no valid data
+#--------------------------------------Read voltage difference (0x38)-----------------------------------------
+def read_voltage_difference(uart=0):                # Read difference between max and min cell voltage
+    send_read(uart=uart, start_addr=0x38, count=1)  # Request 1 register from address 0x38
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage difference
+    return (None, None)                             # Return None if no valid data
+#---------------------------------------------Read power (0x39)-----------------------------------------------
+def read_power(uart=0):                             # Read instantaneous power (watts)
+    send_read(uart=uart, start_addr=0x39, count=1)  # Request 1 register from address 0x39
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        return (data.hex(), raw)                    # Return hex string and power in watts
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------------------------------------------------------------------------------
+# FAULT STATUS FUNCTIONS
+#-------------------------------------------Read fault status 1 (0x3A)----------------------------------------
+def read_fault_status_1(uart=0):                    # Read fault status register 1 (voltage/temp faults)
+    send_read(uart=uart, start_addr=0x3A, count=1)  # Request 1 register from address 0x3A
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data and len(data) >= 2:                     # If valid data with at least 2 bytes
+        byte0 = data[0]                             # Extract first byte (voltage alarms)
+        byte1 = data[1]                             # Extract second byte (temperature alarms)
+        faults = {                                  # Create fault dictionary
+            'cell_v_high_L1': bool(byte0 & 0x01),   # Bit 0: Level 1 cell voltage too high
+            'cell_v_high_L2': bool(byte0 & 0x02),   # Bit 1: Level 2 cell voltage too high
+            'cell_v_low_L1': bool(byte0 & 0x04),    # Bit 2: Level 1 cell voltage too low
+            'cell_v_low_L2': bool(byte0 & 0x08),    # Bit 3: Level 2 cell voltage too low
+            'total_v_high_L1': bool(byte0 & 0x10),  # Bit 4: Level 1 total voltage too high
+            'total_v_high_L2': bool(byte0 & 0x20),  # Bit 5: Level 2 total voltage too high
+            'total_v_low_L1': bool(byte0 & 0x40),   # Bit 6: Level 1 total voltage too low
+            'total_v_low_L2': bool(byte0 & 0x80),   # Bit 7: Level 2 total voltage too low
+            'chg_temp_high_L1': bool(byte1 & 0x01), # Bit 0: Level 1 charging temp too high
+            'chg_temp_high_L2': bool(byte1 & 0x02), # Bit 1: Level 2 charging temp too high
+            'chg_temp_low_L1': bool(byte1 & 0x04),  # Bit 2: Level 1 charging temp too low
+            'chg_temp_low_L2': bool(byte1 & 0x08),  # Bit 3: Level 2 charging temp too low
+            'dis_temp_high_L1': bool(byte1 & 0x10), # Bit 4: Level 1 discharge temp too high
+            'dis_temp_high_L2': bool(byte1 & 0x20), # Bit 5: Level 2 discharge temp too high
+            'dis_temp_low_L1': bool(byte1 & 0x40),  # Bit 6: Level 1 discharge temp too low
+            'dis_temp_low_L2': bool(byte1 & 0x80),} # Bit 7: Level 2 discharge temp too low
+        return (data.hex(), faults)                 # Return hex string and fault dictionary
+    return (None, None)                             # Return None if no valid data
+#----------------------------------------Read fault status 2 (0x3B)-------------------------------------------
+def read_fault_status_2(uart=0):                    # Read fault status register 2 (current/SOC faults)
+    send_read(uart=uart, start_addr=0x3B, count=1)  # Request 1 register from address 0x3B
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data and len(data) >= 2:                     # If valid data with at least 2 bytes
+        byte0 = data[0]                             # Extract first byte (current/SOC alarms)
+        byte1 = data[1]                             # Extract second byte (difference alarms)
+        faults = {                                  # Create fault dictionary
+            'chg_curr_high_L1': bool(byte0 & 0x01), # Bit 0: Level 1 charging current too high
+            'chg_curr_high_L2': bool(byte0 & 0x02), # Bit 1: Level 2 charging current too high
+            'dis_curr_high_L1': bool(byte0 & 0x04), # Bit 2: Level 1 discharge current too high
+            'dis_curr_high_L2': bool(byte0 & 0x08), # Bit 3: Level 2 discharge current too high
+            'soc_high_L1': bool(byte0 & 0x10),      # Bit 4: Level 1 SOC too high
+            'soc_high_L2': bool(byte0 & 0x20),      # Bit 5: Level 2 SOC too high
+            'soc_low_L1': bool(byte0 & 0x40),       # Bit 6: Level 1 SOC too low
+            'soc_low_L2': bool(byte0 & 0x80),       # Bit 7: Level 2 SOC too low
+            'v_diff_high_L1': bool(byte1 & 0x01),   # Bit 0: Level 1 voltage difference too high
+            'v_diff_high_L2': bool(byte1 & 0x02),   # Bit 1: Level 2 voltage difference too high
+            'temp_dif_high_L1': bool(byte1 & 0x04), # Bit 2: Level 1 temperature difference too high
+            'temp_dif_high_L2': bool(byte1 & 0x08),}# Bit 3: Level 2 temperature difference too high
+        return (data.hex(), faults)                 # Return hex string and fault dictionary
+    return (None, None)                             # Return None if no valid data
+#--------------------------------------Read fault status 3 (0x3C)---------------------------------------------
+def read_fault_status_3(uart=0):                    # Read fault status register 3 (hardware faults)
+    send_read(uart=uart, start_addr=0x3C, count=1)  # Request 1 register from address 0x3C
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data and len(data) >= 2:                     # If valid data with at least 2 bytes
+        byte0 = data[0]                             # Extract first byte (MOSFET faults)
+        byte1 = data[1]                             # Extract second byte (system faults)
+        faults = {                                  # Create fault dictionary
+            'chg_mos_overtemp': bool(byte0 & 0x01), # Bit 0: Charging MOSFET over-temperature
+            'dis_mos_overtemp': bool(byte0 & 0x02), # Bit 1: Discharge MOSFET over-temperature
+            'chg_mos_temp_sens_fail': bool(byte0 & 0x04), # Bit 2: Charging MOSFET temp sensor failure
+            'dis_mos_temp_sens_fail': bool(byte0 & 0x08), # Bit 3: Discharge MOSFET temp sensor failure
+            'chg_mos_adhesion_fail': bool(byte0 & 0x10),  # Bit 4: Charging MOSFET adhesion failure
+            'dis_mos_adhesion_fail': bool(byte0 & 0x20),  # Bit 5: Discharge MOSFET adhesion failure
+            'chg_mos_circ_flt': bool(byte0 & 0x40), # Bit 6: Charging MOSFET circuit fault
+            'dis_mos_circ_flt': bool(byte0 & 0x80), # Bit 7: Discharge MOSFET circuit fault
+            'afe_chip_fail': bool(byte1 & 0x01),    # Bit 0: AFE acquisition chip failure
+            'cell_collct_offlne': bool(byte1 & 0x02), # Bit 1: Single unit collection offline
+            'temp_sensor_fail': bool(byte1 & 0x04), # Bit 2: Single temperature sensor failure
+            'eeprom_fail': bool(byte1 & 0x08),      # Bit 3: EEPROM storage failure
+            'rtc_clock_fail': bool(byte1 & 0x10),   # Bit 4: RTC clock failure
+            'precharge_fail': bool(byte1 & 0x20),   # Bit 5: Precharge failed
+            'vehicle_com_fail': bool(byte1 & 0x40), # Bit 6: Vehicle communication failed
+            'network_com_fail': bool(byte1 & 0x80),}# Bit 7: Internal network communication failure
+        return (data.hex(), faults)                 # Return hex string and fault dictionary
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------------------------------------------------------------------------------
+# CONFIGURATION REGISTERS (0x80-0xA8)
+#-----------------------------------------Read rated capacity (0x80)------------------------------------------
+def read_rated_capacity(uart=0):                    # Read BMS configured battery capacity
+    send_read(uart=uart, start_addr=0x80, count=1)  # Request 1 register from address 0x80
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        capacity = raw * 0.1 if raw is not None else None # Convert to Ah (0.1Ah resolution)
+        return (data.hex(), capacity)               # Return hex string and capacity
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------Read cell reference voltage (0x81)--------------------------------------
+def read_cell_reference_voltage(uart=0):            # Read cell reference voltage setting
+    send_read(uart=uart, start_addr=0x81, count=1)  # Request 1 register from address 0x81
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage
+    return (None, None)                             # Return None if no valid data
+#----------------------------------Read number of acquisition boards (0x82)-----------------------------------
+def read_num_acquisition_boards(uart=0):            # Read number of cell acquisition boards
+    send_read(uart=uart, start_addr=0x82, count=1)  # Request 1 register from address 0x82
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        return (data.hex(), raw)                    # Return hex string and count
+    return (None, None)                             # Return None if no valid data
+#----------------------------Read number of units in collection board 1 (0x83)--------------------------------
+def read_num_units_board_1(uart=0):                 # Read number of cells on acquisition board 1
+    send_read(uart=uart, start_addr=0x83, count=1)  # Request 1 register from address 0x83
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        return (data.hex(), raw)                    # Return hex string and count
+    return (None, None)                             # Return None if no valid data
+#----------------------------------Read number of units in collection board 2 (0x84)--------------------------
+def read_num_units_board_2(uart=0):                 # Read number of cells on acquisition board 2
+    send_read(uart=uart, start_addr=0x84, count=1)  # Request 1 register from address 0x84
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        return (data.hex(), raw)                    # Return hex string and count
+    return (None, None)                             # Return None if no valid data
+#-------------------------------Read number of units in collection board 3 (0x85)-----------------------------
+def read_num_units_board_3(uart=0):                 # Read number of cells on acquisition board 3
+    send_read(uart=uart, start_addr=0x85, count=1)  # Request 1 register from address 0x85
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        return (data.hex(), raw)                    # Return hex string and count
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------Read temperature for board 1 (0x86)-------------------------------------
+def read_temperature_board_1(uart=0):               # Read temperature sensor value for board 1
+    send_read(uart=uart, start_addr=0x86, count=1)  # Request 1 register from address 0x86
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature
+    return (None, None)                             # Return None if no valid data
+#--------------------------------------Read temperature for board 2 (0x87)------------------------------------
+def read_temperature_board_2(uart=0):               # Read temperature sensor value for board 2
+    send_read(uart=uart, start_addr=0x87, count=1)  # Request 1 register from address 0x87
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature
+    return (None, None)                             # Return None if no valid data
+#-----------------------------------------Read temperature for board 3 (0x88)---------------------------------
+def read_temperature_board_3(uart=0):               # Read temperature sensor value for board 3
+    send_read(uart=uart, start_addr=0x88, count=1)  # Request 1 register from address 0x88
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------------Read battery type (0x89)------------------------------------------
+def read_battery_type(uart=0):                      # Read battery chemistry type setting
+    send_read(uart=uart, start_addr=0x89, count=1)  # Request 1 register from address 0x89
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        type_map = {0: "LiFePO4", 1: "Ternary", 2: "Lithium Titanate"} # Define battery type lookup
+        battery_type = type_map.get(raw, f"Unknown ({raw})") if raw is not None else None # Map to string
+        return (data.hex(), battery_type)           # Return hex string and type 0=LiP, 1=tern, 2=lith titi
+    return (None, None)                             # Return None if no valid data
+#--------------------------------------------Read sleep wait time (0x8A)--------------------------------------
+def read_sleep_wait_time(uart=0):                   # Read sleep mode wait time setting
+    send_read(uart=uart, start_addr=0x8A, count=1)  # Request 1 register from address 0x8A
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        return (data.hex(), raw)                    # Return hex string and wait time in seconds
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------------------------------------------------------------------------------
+# ALARM THRESHOLD REGISTERS (0x8B-0xA4)
+#-------------------------------Read level 1 alarm - cell voltage too high (0x8B)-----------------------------
+def read_alarm_cell_v_high_L1(uart=0):              # Read level 1 alarm threshold for high cell voltage
+    send_read(uart=uart, start_addr=0x8B, count=1)  # Request 1 register from address 0x8B
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage threshold
+    return (None, None)                             # Return None if no valid data
+#------------------------------Read level 2 alarm - cell voltage too high (0x8C)------------------------------
+def read_alarm_cell_v_high_L2(uart=0):              # Read level 2 alarm threshold for high cell voltage
+    send_read(uart=uart, start_addr=0x8C, count=1)  # Request 1 register from address 0x8C
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage threshold
+    return (None, None)                             # Return None if no valid data
+#------------------------------Read level 1 alarm - cell voltage too low (0x8D)-------------------------------
+def read_alarm_cell_v_low_L1(uart=0):               # Read level 1 alarm threshold for low cell voltage
+    send_read(uart=uart, start_addr=0x8D, count=1)  # Request 1 register from address 0x8D
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage threshold
+    return (None, None)                             # Return None if no valid data
+#-------------------------------Read level 2 alarm - cell voltage too low (0x8E)------------------------------
+def read_alarm_cell_v_low_L2(uart=0):               # Read level 2 alarm threshold for low cell voltage
+    send_read(uart=uart, start_addr=0x8E, count=1)  # Request 1 register from address 0x8E
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage threshold
+    return (None, None)                             # Return None if no valid data
+#---------------------------------Read level 1 alarm - total voltage too high (0x8F)--------------------------
+def read_alarm_total_v_high_L1(uart=0):             # Read level 1 alarm threshold for high total voltage
+    send_read(uart=uart, start_addr=0x8F, count=1)  # Request 1 register from address 0x8F
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.1 if raw is not None else None # Convert to volts (0.1V resolution)
+        return (data.hex(), voltage)                # Return hex string and voltage threshold
+    return (None, None)                             # Return None if no valid data
+#-------------------------------Read level 2 alarm - total voltage too high (0x90)----------------------------
+def read_alarm_total_v_high_L2(uart=0):             # Read level 2 alarm threshold for high total voltage
+    send_read(uart=uart, start_addr=0x90, count=1)  # Request 1 register from address 0x90
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.1 if raw is not None else None # Convert to volts (0.1V resolution)
+        return (data.hex(), voltage)                # Return hex string and voltage threshold
+    return (None, None)                             # Return None if no valid data
+#--------------------------------Read level 1 alarm - total voltage too low (0x91)----------------------------
+def read_alarm_total_v_low_L1(uart=0):              # Read level 1 alarm threshold for low total voltage
+    send_read(uart=uart, start_addr=0x91, count=1)  # Request 1 register from address 0x91
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.1 if raw is not None else None # Convert to volts (0.1V resolution)
+        return (data.hex(), voltage)                # Return hex string and voltage threshold
+    return (None, None)                             # Return None if no valid data
+#------------------------------Read level 2 alarm - total voltage too low (0x92)------------------------------
+def read_alarm_total_v_low_L2(uart=0):              # Read level 2 alarm threshold for low total voltage
+    send_read(uart=uart, start_addr=0x92, count=1)  # Request 1 register from address 0x92
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.1 if raw is not None else None # Convert to volts (0.1V resolution)
+        return (data.hex(), voltage)                # Return hex string and voltage threshold
+    return (None, None)                             # Return None if no valid data
+#-----------------------------Read level 1 alarm - charging current too high (0x93)---------------------------
+def read_alarm_chg_current_high_L1(uart=0):         # Read level 1 alarm threshold for high charge current
+    send_read(uart=uart, start_addr=0x93, count=1)  # Request 1 register from address 0x93
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        current = (raw - 30000) * 0.1 if raw is not None else None # Subtract 30000 offset, multiply by 0.1
+        return (data.hex(), current)                # Return hex string and current threshold
+    return (None, None)                             # Return None if no valid data
+#-----------------------------Read level 2 alarm - charging current too high (0x94)---------------------------
+def read_alarm_chg_current_high_L2(uart=0):         # Read level 2 alarm threshold for high charge current
+    send_read(uart=uart, start_addr=0x94, count=1)  # Request 1 register from address 0x94
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        current = (raw - 30000) * 0.1 if raw is not None else None # Subtract 30000 offset, multiply by 0.1
+        return (data.hex(), current)                # Return hex string and current threshold
+    return (None, None)                             # Return None if no valid data
+#-----------------------------Read level 1 alarm - discharge current too high (0x95)--------------------------
+def read_alarm_dis_current_high_L1(uart=0):         # Read level 1 alarm threshold for high discharge current
+    send_read(uart=uart, start_addr=0x95, count=1)  # Request 1 register from address 0x95
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        current = (raw - 30000) * 0.1 if raw is not None else None # Subtract 30000 offset, multiply by 0.1
+        return (data.hex(), current)                # Return hex string and current threshold
+    return (None, None)                             # Return None if no valid data
+#----------------------------Read level 2 alarm - discharge current too high (0x96)---------------------------
+def read_alarm_dis_current_high_L2(uart=0):         # Read level 2 alarm threshold for high discharge current
+    send_read(uart=uart, start_addr=0x96, count=1)  # Request 1 register from address 0x96
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        current = (raw - 30000) * 0.1 if raw is not None else None # Subtract 30000 offset, multiply by 0.1
+        return (data.hex(), current)                # Return hex string and current threshold
+    return (None, None)                             # Return None if no valid data
+#------------------------Read level 1 alarm - charging temperature too high (0x97)----------------------------
+def read_alarm_chg_temp_high_L1(uart=0):            # Read level 1 alarm threshold for high charge temp
+    send_read(uart=uart, start_addr=0x97, count=1)  # Request 1 register from address 0x97
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature threshold
+    return (None, None)                             # Return None if no valid data
+#-------------------------Read level 2 alarm - charging temperature too high (0x98)---------------------------
+def read_alarm_chg_temp_high_L2(uart=0):            # Read level 2 alarm threshold for high charge temp
+    send_read(uart=uart, start_addr=0x98, count=1)  # Request 1 register from address 0x98
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature threshold
+    return (None, None)                             # Return None if no valid data
+#-------------------------Read level 1 alarm - charging temperature too low (0x99)----------------------------
+def read_alarm_chg_temp_low_L1(uart=0):             # Read level 1 alarm threshold for low charge temp
+    send_read(uart=uart, start_addr=0x99, count=1)  # Request 1 register from address 0x99
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature threshold
+    return (None, None)                             # Return None if no valid data
+#---------------------Read level 2 alarm - charging temperature too low (0x9A)--------------------------------
+def read_alarm_chg_temp_low_L2(uart=0):             # Read level 2 alarm threshold for low charge temp
+    send_read(uart=uart, start_addr=0x9A, count=1)  # Request 1 register from address 0x9A
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature threshold
+    return (None, None)                             # Return None if no valid data
+#------------------------Read level 1 alarm - discharge temperature too high (0x9B)---------------------------
+def read_alarm_dis_temp_high_L1(uart=0):            # Read level 1 alarm threshold for high discharge temp
+    send_read(uart=uart, start_addr=0x9B, count=1)  # Request 1 register from address 0x9B
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature threshold
+    return (None, None)                             # Return None if no valid data
+#-------------------------Read level 2 alarm - discharge temperature too high (0x9C)--------------------------
+def read_alarm_dis_temp_high_L2(uart=0):            # Read level 2 alarm threshold for high discharge temp
+    send_read(uart=uart, start_addr=0x9C, count=1)  # Request 1 register from address 0x9C
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature threshold
+    return (None, None)                             # Return None if no valid data
+#---------------------------Read level 1 alarm - discharge temperature too low (0x9D)-------------------------
+def read_alarm_dis_temp_low_L1(uart=0):             # Read level 1 alarm threshold for low discharge temp
+    send_read(uart=uart, start_addr=0x9D, count=1)  # Request 1 register from address 0x9D
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature threshold
+    return (None, None)                             # Return None if no valid data
+#------------------------Read level 2 alarm - discharge temperature too low (0x9E)----------------------------
+def read_alarm_dis_temp_low_L2(uart=0):             # Read level 2 alarm threshold for low discharge temp
+    send_read(uart=uart, start_addr=0x9E, count=1)  # Request 1 register from address 0x9E
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature threshold
+    return (None, None)                             # Return None if no valid data
+#-------------------------Read level 1 alarm - excessive voltage difference (0x9F)----------------------------
+def read_alarm_v_diff_L1(uart=0):                   # Read level 1 alarm threshold for voltage difference
+    send_read(uart=uart, start_addr=0x9F, count=1)  # Request 1 register from address 0x9F
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage threshold
+    return (None, None)                             # Return None if no valid data
+#------------------------Read level 2 alarm - excessive voltage difference (0xA0)-----------------------------
+def read_alarm_v_diff_L2(uart=0):                   # Read level 2 alarm threshold for voltage difference
+    send_read(uart=uart, start_addr=0xA0, count=1)  # Request 1 register from address 0xA0
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage threshold
+    return (None, None)                             # Return None if no valid data
+#-------------------------Read level 1 alarm - excessive temperature difference (0xA1)------------------------
+def read_alarm_temp_diff_L1(uart=0):                # Read level 1 alarm threshold for temperature difference
+    send_read(uart=uart, start_addr=0xA1, count=1)  # Request 1 register from address 0xA1
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        return (data.hex(), raw)                    # Return hex string and temp difference threshold
+    return (None, None)                             # Return None if no valid data
+#--------------------------Read level 2 alarm - excessive temperature difference (0xA2)-----------------------
+def read_alarm_temp_diff_L2(uart=0):                # Read level 2 alarm threshold for temperature difference
+    send_read(uart=uart, start_addr=0xA2, count=1)  # Request 1 register from address 0xA2
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        return (data.hex(), raw)                    # Return hex string and temp difference threshold
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------Read balancing turn on voltage (0xA3)-----------------------------------
+def read_balance_turn_on_voltage(uart=0):           # Read voltage threshold to activate cell balancing
+    send_read(uart=uart, start_addr=0xA3, count=1)  # Request 1 register from address 0xA3
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage threshold
+    return (None, None)                             # Return None if no valid data
+#-----------------------------Read equilibrium opening voltage difference (0xA4)------------------------------
+def read_balance_voltage_diff(uart=0):              # Read voltage difference threshold to activate balancing
+    send_read(uart=uart, start_addr=0xA4, count=1)  # Request 1 register from address 0xA4
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        voltage = raw * 0.001 if raw is not None else None # Convert mV to V
+        return (data.hex(), voltage)                # Return hex string and voltage difference
+    return (None, None)                             # Return None if no valid data
+#-------------------------------Read MOS temperature protection alarm (0xA8)----------------------------------
+def read_mos_temp_protection(uart=0):               # Read MOSFET over-temperature protection threshold
+    send_read(uart=uart, start_addr=0xA8, count=1)  # Request 1 register from address 0xA8
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        raw = bytes_to_uint16(data)                 # Convert bytes to uint16
+        temp = raw - 40 if raw is not None else None # Subtract 40°C offset
+        return (data.hex(), temp)                   # Return hex string and temperature threshold
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------------------------------------------------------------------------------
+# VERSION AND SYSTEM INFO (0xA9-0xE5)
+#------------------------------Read software version number (0xA9-0xB0, 8 registers)--------------------------
+def read_software_version(uart=0):                  # Read BMS firmware version (8 registers)
+    send_read(uart=uart, start_addr=0xA9, count=8)  # Request 8 registers from address 0xA9
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        version = data.hex()                        # Convert to hex string
+        return (version, version)                   # Return hex string twice (same format)
+    return (None, None)                             # Return None if no valid data
+#-----------------------------Read hardware version number (0xB1-0xB8, 8 registers)---------------------------
+def read_hardware_version(uart=0):                  # Read BMS hardware version (8 registers)
+    send_read(uart=uart, start_addr=0xB1, count=8)  # Request 8 registers from address 0xB1
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        version = data.hex()                        # Convert to hex string
+        return (version, version)                   # Return hex string twice (same format)
+    return (None, None)                             # Return None if no valid data
+#---------------------------------Read machine encoding (0xB9-0xC8, 16 registers)-----------------------------
+def read_machine_encoding(uart=0):                  # Read BMS serial number/encoding (16 registers)
+    send_read(uart=uart, start_addr=0xB9, count=16) # Request 16 registers from address 0xB9
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        encoding = data.hex()                       # Convert to hex string
+        return (encoding, encoding)                 # Return hex string twice (same format)
+    return (None, None)                             # Return None if no valid data
+#----------------------------------Read production date (0xCC-0xCD, 2 registers)------------------------------
+def read_production_date(uart=0):                   # Read BMS manufacturing date (2 registers)
+    send_read(uart=uart, start_addr=0xCC, count=2)  # Request 2 registers from address 0xCC
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data and len(data) >= 4:                     # If valid data with at least 4 bytes
+        year = data[0]                              # Extract year byte (YY format)
+        month = data[1]                             # Extract month byte
+        day = data[2]                               # Extract day byte
+        date_string = f"20{year:02d}-{month:02d}-{day:02d}" # Format as YYYY-MM-DD string
+        return (data.hex(), date_string)            # Return hex string and formatted date
+    return (None, None)                             # Return None if no valid data
+#--------------------------------Read IP address (0xCE-0xE5, up to 24 registers)------------------------------
+def read_ip_address(uart=0):                        # Read BMS network IP address and port (24 registers)
+    send_read(uart=uart, start_addr=0xCE, count=24) # Request 24 registers from address 0xCE
+    time.sleep(0.1)                                 # Wait 100ms for response
+    data = read_response(uart=uart)                 # Read response data
+    if data:                                        # If valid data received
+        try:                                        # Try to decode ASCII
+            ip_string = ''.join(chr(b) for b in data if b != 0x20 and b != 0x00).strip() # Convert bytes to ASCII, remove spaces/nulls
+            return (data.hex(), ip_string)          # Return hex string and IP address string
+        except:                                     # If ASCII decode fails
+            return (data.hex(), data.hex())         # Return hex string for both fields
+    return (None, None)                             # Return None if no valid data
+#-------------------------------------------------------------------------------------------------------------
+#  WRITE FUNCTIONS
+#-------------------------------------------------------------------------------------------------------------
+def send_write(uart=0, slave=0xD2, func=0x06, reg_addr=0x000C, value=0x0001): # Send Modbus write request to BMS
+    frame = bytearray([                             # Create byte array for Modbus write frame
+        slave,                                      # Slave address (0xD2 for Daly BMS)
+        func,                                       # Function code (0x06 = write single register)
+        (reg_addr >> 8) & 0xFF, reg_addr & 0xFF,    # Register address high byte, low byte
+        (value >> 8) & 0xFF, value & 0xFF])         # Data value high byte, low byte
+    frame += modbus_crc(frame)                      # Append CRC checksum to frame
+    uart_port = uart0 if uart == 0 else uart1       # Select UART port based on parameter
+    uart_port.write(frame)                          # Send frame over UART
+    time.sleep_ms(100)                              # Wait 100ms for BMS to process
+    if uart_port.any():                             # Check if any data available in UART buffer
+        resp = uart_port.read()                     # Read all available bytes from UART
+        if len(resp) >= 8 and resp[0] == slave and resp[1] == func: # Validate minimum length, slave addr, function code
+            crc_received = resp[-2:]                # Extract last 2 bytes (CRC)
+            crc_calc = modbus_crc(resp[:-2])        # Calculate CRC on all bytes except CRC itself
+            if crc_received == crc_calc:            # Verify CRC matches
+                resp_addr=(resp[2] << 8) | resp[3]  # Extract register address from response
+                resp_value=(resp[4] << 8) | resp[5] # Extract value from response
+                if resp_addr == reg_addr and resp_value == value: # Verify address and value match request
+                    return True                     # Write successful
+    return False                                    # Write failed or no valid response
+#-------------------------------------------------------------------------------------------------------------
+# CONFIGURATION WRITE FUNCTIONS (0x80-0xA8)
+#------------------------------------------Write rated capacity (0x80)----------------------------------------
+def write_rated_capacity(uart=0, capacity_ah=0):    # Write BMS rated battery capacity
+    value = int(capacity_ah * 10)                   # Convert Ah to 0.1Ah units (multiply by 10)
+    return send_write(uart=uart,                    # Send write command to register 0x80
+                      reg_addr=0x80, value=value)   # Send write command to register 0x80
+#-----------------------------------------Write cell reference voltage (0x81)---------------------------------
+def write_cell_reference_voltage(uart=0, voltage_v=0): # Write cell reference voltage setting
+    value = int(voltage_v * 1000)                   # Convert V to mV (multiply by 1000)
+    return send_write(uart=uart,                    # Send write command to register 0x81
+                      reg_addr=0x81, value=value)   # Send write command to register 0x81
+#--------------------------------------Write number of acquisition boards (0x82)------------------------------
+def write_num_acquisition_boards(uart=0, count=0):  # Write number of cell acquisition boards
+    return send_write(uart=uart,                    # Send write command to register 0x82
+                      reg_addr=0x82, value=count)   # Send write command to register 0x82
+#-------------------------------Write number of units in collection board 1 (0x83)----------------------------
+def write_num_units_board_1(uart=0, count=0):       # Write number of cells on acquisition board 1
+    return send_write(uart=uart,                    # Send write command to register 0x83
+                      reg_addr=0x83, value=count)   # Send write command to register 0x83
+#------------------------------Write number of units in collection board 2 (0x84)-----------------------------
+def write_num_units_board_2(uart=0, count=0):       # Write number of cells on acquisition board 2
+    return send_write(uart=uart,                    # Send write command to register 0x84
+                      reg_addr=0x84, value=count)   # Send write command to register 0x84
+#------------------------------Write number of units in collection board 3 (0x85)-----------------------------
+def write_num_units_board_3(uart=0, count=0):       # Write number of cells on acquisition board 3
+    return send_write(uart=uart,                    # Send write command to register 0x85
+                      reg_addr=0x85, value=count)   # Send write command to register 0x85
+#--------------------------------------Write temperature for board 1 (0x86)-----------------------------------
+def write_temperature_board_1(uart=0, temp_c=0):    # Write temperature sensor value for board 1
+    value = int(temp_c + 40)                        # Add 40°C offset
+    return send_write(uart=uart,                    #
+                      reg_addr=0x86, value=value) # Send write command to register 0x86
+#--------------------------------------Write temperature for board 2 (0x87)-----------------------------------
+def write_temperature_board_2(uart=0, temp_c=0):    # Write temperature sensor value for board 2
+    value = int(temp_c + 40)                        # Add 40°C offset
+    return send_write(uart=uart,                    # Send write command to register 0x87
+                      reg_addr=0x87, value=value)   # Send write command to register 0x87
+#-------------------------------------Write temperature for board 3 (0x88)------------------------------------
+def write_temperature_board_3(uart=0, temp_c=0):    # Write temperature sensor value for board 3
+    value = int(temp_c + 40)                        # Add 40°C offset
+    return send_write(uart=uart,                    # Send write command to register 0x88
+                      reg_addr=0x88, value=value)   # Send write command to register 0x88
+#------------------------------------------Write battery type (0x89)------------------------------------------
+def write_battery_type(uart=0, battery_type=0):     # Write battery chemistry type setting
+    if battery_type not in [0, 1, 2]:               # Validate battery type is valid value
+        return False                                # Return False if invalid type
+    return send_write(uart=uart, reg_addr=0x89,     # Send write command to register 0x89
+                      value=battery_type)           # Send write command to register 0x89
+#--------------------------------------Write sleep wait time (0x8A)------------------------------------------
+def write_sleep_wait_time(uart=0, seconds=0):       # Write sleep mode wait time setting
+    return send_write(uart=uart,                    #
+                      reg_addr=0x8A, value=seconds) # Send write command to register 0x8A
+#-------------------------------------------------------------------------------------------------------------
+#                        ALARM THRESHOLD WRITE FUNCTIONS (0x8B-0xA4)
+#-----------------------------Write level 1 alarm - cell voltage too high (0x8B)------------------------------
+def write_alarm_cell_v_high_L1(uart=0, voltage_v=0):# Write level 1 alarm threshold for high cell voltage
+    value = int(voltage_v * 1000)                   # Convert V to mV (multiply by 1000)
+    return send_write(uart=uart,                    # Send write command to register 0x8B
+                      reg_addr=0x8B, value=value)   # Send write command to register 0x8B
+#-----------------------------Write level 2 alarm - cell voltage too high (0x8C)------------------------------
+def write_alarm_cell_v_high_L2(uart=0, voltage_v=0):# Write level 2 alarm threshold for high cell voltage
+    value = int(voltage_v * 1000)                   # Convert V to mV (multiply by 1000)
+    return send_write(uart=uart,                    #
+                      reg_addr=0x8C, value=value)   # Send write command to register 0x8C
+#-----------------------------Write level 1 alarm - cell voltage too low (0x8D)-------------------------------
+def write_alarm_cell_v_low_L1(uart=0, voltage_v=0): # Write level 1 alarm threshold for low cell voltage
+    value = int(voltage_v * 1000)                   # Convert V to mV (multiply by 1000)
+    return send_write(uart=uart,                    # Send write command to register 0x8D
+                      reg_addr=0x8D, value=value)   # Send write command to register 0x8D
+#-----------------------------Write level 2 alarm - cell voltage too low (0x8E)-------------------------------
+def write_alarm_cell_v_low_L2(uart=0, voltage_v=0): # Write level 2 alarm threshold for low cell voltage
+    value = int(voltage_v * 1000)                   # Convert V to mV (multiply by 1000)
+    return send_write(uart=uart,                    # Send write command to register 0x8E
+                      reg_addr=0x8E, value=value)   # Send write command to register 0x8E
+#---------------------------Write level 1 alarm - total voltage too high (0x8F)-------------------------------
+def write_alarm_total_v_high_L1(uart=0, voltage_v=0): # Write level 1 alarm threshold for high total voltage
+    value = int(voltage_v * 10)                     # Convert V to 0.1V units (multiply by 10)
+    return send_write(uart=uart,                    # Send write command to register 0x8F
+                      reg_addr=0x8F, value=value)   # Send write command to register 0x8F
+#---------------------------Write level 2 alarm - total voltage too high (0x90)-------------------------------
+def write_alarm_total_v_high_L2(uart=0, voltage_v=0): # Write level 2 alarm threshold for high total voltage
+    value = int(voltage_v * 10)                     # Convert V to 0.1V units (multiply by 10)
+    return send_write(uart=uart,                    # Send write command to register 0x90
+                      reg_addr=0x90, value=value)   # Send write command to register 0x90
+#---------------------------Write level 1 alarm - total voltage too low (0x91)--------------------------------
+def write_alarm_total_v_low_L1(uart=0, voltage_v=0): # Write level 1 alarm threshold for low total voltage
+    value = int(voltage_v * 10)                     # Convert V to 0.1V units (multiply by 10)
+    return send_write(uart=uart,                    #
+                      reg_addr=0x91, value=value) # Send write command to register 0x91
+#---------------------------Write level 2 alarm - total voltage too low (0x92)--------------------------------
+def write_alarm_total_v_low_L2(uart=0, voltage_v=0): # Write level 2 alarm threshold for low total voltage
+    value = int(voltage_v * 10)                     # Convert V to 0.1V units (multiply by 10)
+    return send_write(uart=uart,                    #
+                      reg_addr=0x92, value=value) # Send write command to register 0x92
+#-------------------------Write level 1 alarm - charging current too high (0x93)------------------------------
+def write_alarm_chg_current_high_L1(uart=0, current_a=0): # Write level 1 alarm threshold for high charge current
+    value = int((current_a / 0.1) + 30000)          # Convert A to 0.1A units, add 30000 offset
+    return send_write(uart=uart,                    # Send write command to register 0x93
+                      reg_addr=0x93, value=value)   # Send write command to register 0x93
+#-------------------------Write level 2 alarm - charging current too high (0x94)------------------------------
+def write_alarm_chg_current_high_L2(uart=0, current_a=0): # Write level 2 alarm threshold for high charge current
+    value = int((current_a / 0.1) + 30000)          # Convert A to 0.1A units, add 30000 offset
+    return send_write(uart=uart,                    #
+                      reg_addr=0x94, value=value) # Send write command to register 0x94
+#------------------------Write level 1 alarm - discharge current too high (0x95)------------------------------
+def write_alarm_dis_current_high_L1(uart=0, current_a=0): # Write level 1 alarm threshold for high discharge current
+    value = int((current_a / 0.1) + 30000)          # Convert A to 0.1A units, add 30000 offset
+    return send_write(uart=uart,                    # Send write command to register 0x95
+                      reg_addr=0x95, value=value)   # Send write command to register 0x95
+#------------------------Write level 2 alarm - discharge current too high (0x96)------------------------------
+def write_alarm_dis_current_high_L2(uart=0, current_a=0): # Write level 2 alarm threshold for high discharge current
+    value = int((current_a / 0.1) + 30000)          # Convert A to 0.1A units, add 30000 offset
+    return send_write(uart=uart,                    # Send write command to register 0x96
+                      reg_addr=0x96, value=value)   # Send write command to register 0x96
+#---------------------Write level 1 alarm - charging temperature too high (0x97)------------------------------
+def write_alarm_chg_temp_high_L1(uart=0, temp_c=0): # Write level 1 alarm threshold for high charge temp
+    value = int(temp_c + 40)                        # Add 40°C offset
+    return send_write(uart=uart,                    # Send write command to register 0x97
+                      reg_addr=0x97, value=value)   # Send write command to register 0x97
+#---------------------Write level 2 alarm - charging temperature too high (0x98)------------------------------
+def write_alarm_chg_temp_high_L2(uart=0, temp_c=0): # Write level 2 alarm threshold for high charge temp
+    value = int(temp_c + 40)                        # Add 40°C offset
+    return send_write(uart=uart,                    # Send write command to register 0x98
+                      reg_addr=0x98, value=value)   # Send write command to register 0x98
+#---------------------Write level 1 alarm - charging temperature too low (0x99)-------------------------------
+def write_alarm_chg_temp_low_L1(uart=0, temp_c=0):  # Write level 1 alarm threshold low charge temp
+    value = int(temp_c + 40)                        # Add 40°C offset
+    return send_write(uart=uart,                    # Send write command to register 0x99
+                      reg_addr=0x99, value=value)   # Send write command to register 0x99
+#---------------------Write level 2 alarm - charging temperature too low (0x9A)-------------------------------
+def write_alarm_chg_temp_low_L2(uart=0, temp_c=0):  # Write level 2 alarm threshold low charge temp
+    value = int(temp_c + 40)                        # Add 40°C offset
+    return send_write(uart=uart,                    # Send write command to register 0x9A
+                      reg_addr=0x9A, value=value)   # Send write command to register 0x9A
+#---------------------Write level 1 alarm - discharge temperature too high (0x9B)-----------------------------
+def write_alarm_dis_temp_high_L1(uart=0, temp_c=0): # Set level 1 alarm thresh high disch temp
+    value = int(temp_c + 40)                        # Add 40°C offset
+    return send_write(uart=uart,                    # Send write command to register 0x9B
+                      reg_addr=0x9B, value=value)   # Send write command to register 0x9B
+#---------------------Write level 2 alarm - discharge temperature too high (0x9C)-----------------------------
+def write_alarm_dis_temp_high_L2(uart=0, temp_c=0): # Set level 2 alarm thresh high disch temp
+    value = int(temp_c + 40)                        # Add 40°C offset
+    return send_write(uart=uart,                    # Send write command to register 0x9C
+                      reg_addr=0x9C, value=value)   # Send write command to register 0x9C
+#---------------------Write level 1 alarm - discharge temperature too low (0x9D)------------------------------
+def write_alarm_dis_temp_low_L1(uart=0, temp_c=0):  # Set level 1 alarm thresh low disch temp
+    value = int(temp_c + 40)                        # Add 40°C offset
+    return send_write(uart=uart, reg_addr=0x9D, value=value) # Send write command to register 0x9D
+#---------------------Write level 2 alarm - discharge temperature too low (0x9E)------------------------------
+def write_alarm_dis_temp_low_L2(uart=0, temp_c=0):  # Set level 2 alarm thresh low disch temp
+    value = int(temp_c + 40)                        # Add 40°C offset
+    return send_write(uart=uart,                    # Send write command to register 0x9E
+                      reg_addr=0x9E, value=value)   # Send write command to register 0x9E
+#----------------------Write level 1 alarm - excessive voltage difference (0x9F)------------------------------
+def write_alarm_v_diff_L1(uart=0, voltage_v=0):     # Set level 1 alarm thresh for volt diff
+    value = int(voltage_v * 1000)                   # Convert V to mV (multiply by 1000)
+    return send_write(uart=uart,                    #
+                      reg_addr=0x9F, value=value)   # Send write command to register 0x9F
+#----------------------Write level 2 alarm - excessive voltage difference (0xA0)------------------------------
+def write_alarm_v_diff_L2(uart=0, voltage_v=0):     # Set level 2 alarm thresh for volt diff
+    value = int(voltage_v * 1000)                   # Convert V to mV (multiply by 1000)
+    return send_write(uart=uart,                    # Send write command to register 0xA0
+                      reg_addr=0xA0, value=value)   # Send write command to register 0xA0
+#--------------------Write level 1 alarm - excessive temperature difference (0xA1)----------------------------
+def write_alarm_temp_diff_L1(uart=0, temp_diff_c=0):# Set level 1 alarm thresh for temp diff, True if else False
+    return send_write(uart=uart, reg_addr=0xA1,     # Send write command to register 0xA1
+                      value=int(temp_diff_c))       # Send write command to register 0xA1
+#--------------------Write level 2 alarm - excessive temperature difference (0xA2)----------------------------
+def write_alarm_temp_diff_L2(uart=0, temp_diff_c=0):# Set level 2 alarm thresh for temp diff, True if else False
+    return send_write(uart=uart, reg_addr=0xA2,     # Send write command to register 0xA2
+                      value=int(temp_diff_c))       # Send write command to register 0xA2
+#-----------------------------------Write balancing turn on voltage (0xA3)-------------------------------------
+def write_balance_turn_on_voltage(uart=0, voltage_v=0): # Set volt thresh to activate cell balance, True if else False
+    value = int(voltage_v * 1000)                   # Convert V to mV (multiply by 1000)
+    return send_write(uart=uart,                    # Send write command to register 0xA3
+                      reg_addr=0xA3, value=value)   # Send write command to register 0xA3
+#-------------------------------Write equilibrium opening voltage difference (0xA4)----------------------------
+def write_balance_voltage_diff(uart=0, voltage_v=0): # Write voltage diff thresh, True if else False
+    value = int(voltage_v * 1000)                   # Convert V to mV (multiply by 1000)
+    return send_write(uart=uart,                    # Send write command to register 0xA4
+                      reg_addr=0xA4, value=value)   # Send write command to register 0xA4
+#-------------------------------------------------------------------------------------------------------------
+# MOSFET CONTROL FUNCTIONS (0xA5-0xA6)
+#--------------------------------------Write charging MOS switch (0xA5)---------------------------------------
+def write_charge_mos_switch(uart=0, enable=False):  # Set charge MOSFET switch control, True if else False
+    value = 1 if enable else 0                      # Convert boolean to 1 or 0
+    return send_write(uart=uart,                    # Send write command to register 0xA5
+                      reg_addr=0xA5, value=value)   # Send write command to register 0xA5
+#---------------------------Write discharge MOS switch (0xA6)-----------------------------
+def write_discharge_mos_switch(uart=0, enable=False): # Set discharge MOSFET switch control
+    value = 1 if enable else 0                      # Convert boolean to 1 or 0
+    return send_write(uart=uart,                    # Send write command to register 0xA6
+                      reg_addr=0xA6, value=value)   # Send write command to register 0xA6
+#-------------------------------------------------------------------------------------------------------------
+# SOC AND PROTECTION SETTINGS (0xA7-0xA8)
+#------------------------------------------Set State of Charge value (0xA7)----------------------------------
+def write_soc_settings(uart=0, soc_percentage=0):   # Set State of Charge val, True if else False
+    value = int(soc_percentage * 10)                # Convert % to 0.1% units (multiply by 10)
+    return send_write(uart=uart,                    # Send write command to register 0xA7
+                      reg_addr=0xA7, value=value)   # Send write command to register 0xA7
+#-------------------Write MOS temperature protection alarm (0xA8)-------------------------
+def write_mos_temp_protection(uart=0, temp_c=0):    # Set over-temp thresh, True if else False
+    value = int(temp_c + 40)                        # Add 40°C offset
+    return send_write(uart=uart,                    # Send write command to register 0xA8
+                      reg_addr=0xA8, value=value)   # Send write command to register 0xA8
+#-------------------------------------------------------------------------------------------------------------
+# SYSTEM CONTROL COMMANDS (0xF0-0xF3)
+#------------------------------------------System restart (0xF0)----------------------------------------------
+def system_restart(uart=0):                         # BMS restart Command, True if else False
+    return send_write(uart=uart,                    # Send restart command to register 0xF0
+                      reg_addr=0xF0, value=0x0001)  # Send restart command to register 0xF0
+#------------------------------------------System shutdown (0xF1)---------------------------------------------
+def system_shutdown(uart=0):                        # shutdown BMS, True if else False
+    return send_write(uart=uart,                    # Send shutdown command to register 0xF1
+                      reg_addr=0xF1, value=0x0001)  # Send shutdown command to register 0xF1
+#--------------------------------------Return current to zero (0xF2)------------------------------------------
+def current_calibration_zero(uart=0):               # Reset current sensor to 0, True if else False
+    return send_write(uart=uart,                    # Send current zero command to register 0xF2
+                      reg_addr=0xF2, value=0x0001)  # Send current zero command to register 0xF2
+#----------------------------------System reset to factory defaults (0xF3)------------------------------------
+def factory_reset(uart=0):                          # Set to factory defaults, True if else False
+    return send_write(uart=uart,                    #
+                      reg_addr=0xF3, value=0x0001)  # Send factory reset command to register 0xF3
+#-------------------------------------------------------------------------------------------------------------
+# EXAMPLE USAGE
+#----------------------------------------Test function to demonstrate usage-----------------------------------
+def test_bms_reads(uart=0):                         # Test function to demonstrate basic BMS reads
+    print("\n=== BMS Status Report ===\n")          # Print header
+    hex_val, voltage = read_total_voltage(uart=uart)# Read total pack voltage
+    if voltage is not None:                         # If read successful
+        print(f"Total Voltage: {voltage:.2f} V (hex: {hex_val})") # Print voltage with 2 decimal places
+    
+    hex_val, current = read_current(uart=uart)      # Read pack current
+    if current is not None:                         # If read successful
+        print(f"Current: {current:.2f} A (hex: {hex_val})") # Print current with 2 decimal places
+    
+    hex_val, soc = read_soc(uart=uart)              # Read state of charge
+    if soc is not None:                             # If read successful
+        print(f"State of Charge: {soc:.1f}% (hex: {hex_val})") # Print SOC with 1 decimal place
+    
+    hex_val, status = read_charge_discharge_status(uart=uart) # Read charge/discharge status
+    if status is not None:                          # If read successful
+        print(f"Status: {status} (hex: {hex_val})") # Print status string
+    
+    hex_val, chg_mos = read_charge_mos_status(uart=uart) # Read charge MOSFET status
+    if chg_mos is not None:                         # If read successful
+        print(f"Charge MOS: {chg_mos} (hex: {hex_val})") # Print charge MOS status
+    
+    hex_val, dis_mos = read_discharge_mos_status(uart=uart) # Read discharge MOSFET status
+    if dis_mos is not None:                         # If read successful
+        print(f"Discharge MOS: {dis_mos} (hex: {hex_val})") # Print discharge MOS status
+    
+    hex_val, voltages = read_cell_voltages(uart=uart, num_cells=8) # Read all cell voltages (8S pack)
+    if voltages:                                    # If read successful
+        print(f"\nCell Voltages (hex: {hex_val}):") # Print header with hex data
+        for i, v in enumerate(voltages):            # Loop through each cell
+            print(f"  Cell {i+1}: {v:.3f} V")       # Print cell number and voltage with 3 decimals
+    
+    hex_val, temps = read_temperatures(uart=uart, num_sensors=8) # Read all temperature sensors
+    if temps:                                       # If read successful
+        print(f"\nTemperatures (hex: {hex_val}):")  # Print header with hex data
+        for i, t in enumerate(temps):               # Loop through each sensor
+            print(f"  Sensor {i+1}: {t}°C")         # Print sensor number and temperature
+    
+    hex_val, faults = read_fault_status_1(uart=uart)# Read fault status register 1
+    if faults:                                      # If read successful
+        print(f"\nFault Status 1 (hex: {hex_val}):")# Print header with hex data
+        active_faults = [k for k, v in faults.items() if v] # Filter to only active faults (True values)
+        if active_faults:                           # If any faults active
+            for fault in active_faults:             # Loop through active faults
+                    print(f"  WARNING: {fault}")    # Print fault name
+            else:                                   # If no faults
+                print("  No faults")                # Print no faults message
+#-------------------------------------------------------------------------------------------------------------
+#------------------------------Test function to read configuration parameters---------------------------------
+def test_bms_configuration(uart=0):                 # Test function to read BMS configuration
+    print("\n=== BMS Configuration ===\n")          # Print header
+    
+    hex_val, capacity = read_rated_capacity(uart=uart) # Read rated battery capacity
+    if capacity is not None:                        # If read successful
+        print(f"Rated Capacity: {capacity:.1f} Ah (hex: {hex_val})") # Print capacity
+    
+    hex_val, battery_type = read_battery_type(uart=uart) # Read battery chemistry type
+    if battery_type is not None:                    # If read successful
+        print(f"Battery Type: {battery_type} (hex: {hex_val})") # Print battery type
+    
+    hex_val, ref_voltage = read_cell_reference_voltage(uart=uart) # Read reference voltage
+    if ref_voltage is not None:                     # If read successful
+        print(f"Cell Reference Voltage: {ref_voltage:.3f} V (hex: {hex_val})") # Print reference voltage
+    
+    hex_val, sw_version = read_software_version(uart=uart) # Read software version
+    if sw_version is not None:                      # If read successful
+        print(f"Software Version: {sw_version}")    # Print software version
+    
+    hex_val, hw_version = read_hardware_version(uart=uart) # Read hardware version
+    if hw_version is not None:                      # If read successful
+        print(f"Hardware Version: {hw_version}")    # Print hardware version
+    
+    hex_val, prod_date = read_production_date(uart=uart) # Read production date
+    if prod_date is not None:                       # If read successful
+        print(f"Production Date: {prod_date} (hex: {hex_val})") # Print production date
+    
+    print("\n=== Alarm Thresholds ===")             # Print alarm section header
+    hex_val, v_high = read_alarm_cell_v_high_L1(uart=uart) # Read high voltage alarm threshold
+    if v_high is not None:                          # If read successful
+        print(f"Cell V High L1: {v_high:.3f} V (hex: {hex_val})") # Print threshold
+    
+    hex_val, v_low = read_alarm_cell_v_low_L1(uart=uart) # Read low voltage alarm threshold
+    if v_low is not None:                           # If read successful
+        print(f"Cell V Low L1: {v_low:.3f} V (hex: {hex_val})") # Print threshold
+    
+    hex_val, balance_v = read_balance_turn_on_voltage(uart=uart) # Read balancing voltage threshold
+    if balance_v is not None:                       # If read successful
+        print(f"Balance Turn-on Voltage: {balance_v:.3f} V (hex: {hex_val})") # Print threshold
+#-------------------------------------------------------------------------------------------------------------
+#                                        WRITE TEST FUNCTIONS
+#-------------------------------------------------------------------------------------------------------------
+def test_write_functions(uart=0):                   # Test function to demonstrate write operations
+    print("\n=== BMS Write Function Test ===\n")    # Print header
+    
+    hex_val, balance_v = read_balance_turn_on_voltage(uart=uart) # Read current balance voltage
+    if balance_v is not None:                       # If read successful
+        print(f"Current Balance Voltage: {balance_v:.3f} V") # Print current value
+    
+    # Example: Write new balance voltage (commented out for safety)
+    success = write_balance_turn_on_voltage(uart=uart, voltage_v=3.3) # Write new balance voltage of 3.450V
+    if success:                                   # If write successful
+         print("Successfully wrote new balance voltage") # Print success message
+         time.sleep(0.5)                           # Wait for BMS to update
+         hex_val, new_balance_v = read_balance_turn_on_voltage(uart=uart) # Read back to verify
+         if new_balance_v is not None:             # If read successful
+             print(f"New Balance Voltage: {new_balance_v:.3f} V") # Print new value
+    
+#-------------------------------------------------------------------------------------------------------------
+# Uncomment below to run tests
+# test_bms_reads(uart=0)                            # Test UART0 BMS
+#test_bms_reads(uart=1)                             # Test UART1 BMS
+
+#test_write_functions(uart=1)                       # Test write functions (use with caution!)
+#test_bms_configuration(uart=1)                     # Test configuration read on UART0
+#-------------------------------------------------------------------------------------------------------------
+
